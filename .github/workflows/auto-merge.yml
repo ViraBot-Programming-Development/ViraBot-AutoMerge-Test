@@ -1,0 +1,245 @@
+name: ViraBot Secure Auto Merge
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: virabot-secure-automerge
+  cancel-in-progress: false
+
+jobs:
+  secure-auto-merge:
+    name: Validate and Merge Contributors
+    runs-on: ubuntu-latest
+
+    if: github.event.pull_request.draft == false
+
+    steps:
+      - name: Validate PR and Merge
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const number = context.issue.number;
+
+            const fail = (message) => {
+              core.setFailed(message);
+              throw new Error(message);
+            };
+
+            const { data: pr } =
+              await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: number
+              });
+
+            if (pr.state !== "open") {
+              return;
+            }
+
+            if (pr.draft) {
+              core.info("Draft PR. Skipping.");
+              return;
+            }
+
+            const files = await github.paginate(
+              github.rest.pulls.listFiles,
+              {
+                owner,
+                repo,
+                pull_number: number,
+                per_page: 100
+              }
+            );
+
+            if (files.length !== 1) {
+              fail("Only CONTRIBUTORS.md may be changed.");
+            }
+
+            const file = files[0];
+
+            if (file.filename !== "CONTRIBUTORS.md") {
+              fail("Unauthorized file modification.");
+            }
+
+            if (file.status !== "modified") {
+              fail("CONTRIBUTORS.md must already exist.");
+            }
+
+            if (file.deletions !== 0) {
+              fail("Deleting existing content is forbidden.");
+            }
+
+            if (file.additions < 1) {
+              fail("At least one contributor must be added.");
+            }
+
+            const readFile = async (
+              repoOwner,
+              repoName,
+              ref
+            ) => {
+              const { data } =
+                await github.rest.repos.getContent({
+                  owner: repoOwner,
+                  repo: repoName,
+                  path: "CONTRIBUTORS.md",
+                  ref
+                });
+
+              if (Array.isArray(data) ||
+                  data.type !== "file" ||
+                  data.encoding !== "base64") {
+                fail("Invalid CONTRIBUTORS.md.");
+              }
+
+              return Buffer.from(
+                data.content,
+                "base64"
+              );
+            };
+
+            const original = await readFile(
+              owner,
+              repo,
+              pr.base.sha
+            );
+
+            const updated = await readFile(
+              pr.head.repo.owner.login,
+              pr.head.repo.name,
+              pr.head.sha
+            );
+
+            // Reject large or binary files.
+            if (updated.length > 100000) {
+              fail("CONTRIBUTORS.md is too large.");
+            }
+
+            if (updated.includes(0)) {
+              fail("Binary content is not allowed.");
+            }
+
+            // Existing content must remain identical.
+            if (
+              updated.length <= original.length ||
+              !updated.subarray(
+                0,
+                original.length
+              ).equals(original)
+            ) {
+              fail("Existing content was modified.");
+            }
+
+            const oldText = original.toString("utf8");
+            const newText = updated.toString("utf8");
+
+            // Reject invalid UTF-8.
+            if (
+              !Buffer.from(oldText).equals(original) ||
+              !Buffer.from(newText).equals(updated)
+            ) {
+              fail("Invalid UTF-8 encoding.");
+            }
+
+            // Require an existing newline before additions.
+            if (
+              original.length > 0 &&
+              !oldText.endsWith("\n")
+            ) {
+              fail("Existing file must end with a newline.");
+            }
+
+            const addedText = newText.slice(
+              oldText.length
+            );
+
+            if (!addedText.endsWith("\n")) {
+              fail("New entries must end with a newline.");
+            }
+
+            const names = addedText
+              .slice(0, -1)
+              .split("\n");
+
+            if (names.length > 20) {
+              fail("Maximum 20 names per PR.");
+            }
+
+            const namePattern =
+              /^- [\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} ._-]{0,59}$/u;
+
+            const existingNames = new Set(
+              oldText
+                .split("\n")
+                .filter(line => namePattern.test(line))
+                .map(line => line.toLowerCase())
+            );
+
+            const newNames = new Set();
+
+            for (const name of names) {
+              if (!namePattern.test(name)) {
+                fail("Invalid contributor name: " + name);
+              }
+
+              const normalized = name.toLowerCase();
+
+              if (existingNames.has(normalized)) {
+                fail("Contributor already exists.");
+              }
+
+              if (newNames.has(normalized)) {
+                fail("Duplicate contributor.");
+              }
+
+              newNames.add(normalized);
+            }
+
+            // Recheck PR state before merging.
+            const { data: latest } =
+              await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: number
+              });
+
+            if (
+              latest.state !== "open" ||
+              latest.draft ||
+              latest.head.sha !== pr.head.sha ||
+              latest.base.sha !== pr.base.sha
+            ) {
+              fail("PR changed during validation.");
+            }
+
+            core.info("All contributor checks passed.");
+
+            const result = await github.rest.pulls.merge({
+              owner,
+              repo,
+              pull_number: number,
+              sha: pr.head.sha,
+              merge_method: "squash",
+              commit_title:
+                "docs: add verified contributors"
+            });
+
+            if (!result.data.merged) {
+              fail("GitHub did not merge the PR.");
+            }
+
+            core.info("PR merged successfully!");
